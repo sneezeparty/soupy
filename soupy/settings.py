@@ -586,6 +586,28 @@ class Settings:
         """``site=fixer`` pairs, parsed by ``soupy.linkfix.parse_sites``. Empty: every site, default fixers."""
         return _env_str("LINK_FIX_SITES")
 
+    # ----- Wrapped (soupy.cogs.wrapped) ----------------------------------
+
+    @cached_property
+    def wrapped_dir(self) -> str:
+        """Folder of finished Wrapped decks and their ``wrapped.json``. Empty: Wrapped is off."""
+        return _env_str("WRAPPED_DIR")
+
+    @cached_property
+    def wrapped_command(self) -> str:
+        """Name of the slash command that brings the server's deck back. Empty: no command."""
+        return _env_str("WRAPPED_COMMAND")
+
+    @cached_property
+    def wrapped_guild_ids(self) -> List[int]:
+        """Servers where that command is offered. Empty: nowhere."""
+        return _env_int_list("WRAPPED_GUILD_IDS")
+
+    @cached_property
+    def wrapped_rehearsal(self) -> bool:
+        """Only OWNER_IDS get Wrapped, and the command is hidden from non-admins."""
+        return _env_bool("WRAPPED_REHEARSAL", default=False)
+
     # ----- URL processing ------------------------------------------------
 
     @cached_property

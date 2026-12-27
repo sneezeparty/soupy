@@ -3305,6 +3305,11 @@ async def load_extensions():
     except Exception as e:
         logger.error(f"❌ Failed to load linkfix extension: {e}")
 
+    try:
+        await bot.load_extension("soupy.cogs.wrapped")
+    except Exception as e:
+        logger.error(f"❌ Failed to load wrapped extension: {e}")
+
 
 # Then your existing on_ready event can use it
 @bot.event
@@ -3361,25 +3366,21 @@ async def on_ready():
         except Exception as e:
             logger.error(f"Global slash-command sync failed: {e}")
 
-        # Clear any stale guild-scoped registrations left over from previous
-        # versions of this code (or from manual `!synccommands guild` runs).
-        # Sending an empty bulk-upsert for a guild removes that guild's
-        # guild-scoped commands without touching globals — this is what
-        # self-heals the duplicate-command UI on next restart. Idempotent:
-        # if a guild has none, it stays at none.
+        # Each guild's scoped commands are replaced with the ones the tree holds
+        # for that guild. At startup that is none, except a command a cog
+        # deliberately offers in a few servers (soupy.cogs.wrapped), so stale
+        # copies of global commands left by older versions or a manual
+        # `!synccommands guild` are removed. That self-heals the
+        # duplicate-command UI on the next restart. Idempotent.
         for g in list(bot.guilds):
             try:
-                bot.tree.clear_commands(guild=discord.Object(id=g.id))
-                cleared = await bot.tree.sync(guild=discord.Object(id=g.id))
-                if cleared:
-                    logger.info(
-                        f"⚠️ Guild {g.name!r} ({g.id}) still reported {len(cleared)} "
-                        f"guild-scoped commands after clear — Discord may take a moment to settle."
-                    )
+                scoped = await bot.tree.sync(guild=discord.Object(id=g.id))
+                if scoped:
+                    logger.info(f"🧹 {g.name!r} ({g.id}) has its own commands: {[cmd.name for cmd in scoped]}")
                 else:
                     logger.info(f"🧹 Cleared guild-scoped command overrides for {g.name!r} ({g.id})")
             except Exception as e:
-                logger.warning(f"Could not clear guild-scoped commands for {g.id}: {e}")
+                logger.warning(f"Could not sync guild-scoped commands for {g.id}: {e}")
     except Exception as e:
         logger.error(f"Error during slash-command sync: {e}")
 

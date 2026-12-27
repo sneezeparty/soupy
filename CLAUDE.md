@@ -105,6 +105,8 @@ Web panel binds to `0.0.0.0:4941` by default (override with `SOUPY_WEB_HOST` / `
 | [soupy/triggers.py](soupy/triggers.py) | Pure respond/don't-respond predicates |
 | [soupy/cogs/linkfix.py](soupy/cogs/linkfix.py) | Cog — replies with a fixer-site link (oginstagram.com, fxtwitter.com …) when a member's link is a video Discord can't play, checked on the fixer's page first; `LINK_FIX_*` settings |
 | [soupy/linkfix.py](soupy/linkfix.py) | Pure rules behind it: which links are posts, which previews play a video, whether a fixer page has one, the rewrite. Soupy's link-only replies are kept out of chat history and his self-memory (`is_bare_links`) |
+| [soupy/cogs/wrapped.py](soupy/cogs/wrapped.py) | Cog — year-end Wrapped: `!wrapped` (owner) posts the server's deck with a 🎁 Open my Wrapped button; each member pages through their own deck privately and posts all or part of it; `WRAPPED_COMMAND` brings the server's deck back. `WRAPPED_REHEARSAL` limits it to owners |
+| [soupy/wrapped.py](soupy/wrapped.py) | The decks folder behind it (`WRAPPED_DIR`, `wrapped.json`): loading, checks, splitting a deck into messages of ten. The decks are real members' stats and never enter the repo |
 | [soupy/timeaware.py](soupy/timeaware.py) | Time awareness for chat: the clock line, age phrases, history markers |
 | [soupy/scheduling.py](soupy/scheduling.py) | Shared local-time windows + atomic JSON state files for the autonomous loops |
 | [run_all.py](run_all.py) | Launcher: starts uvicorn with `SOUPY_AUTOSTART_BOT=1` |
@@ -228,6 +230,8 @@ See [requirements.txt](requirements.txt) for the full dependency list. Vision (`
 | `/weather <location>` | main | Weather lookup |
 | `/8ball` / `/9ball` | main | Magic 8-ball (classic / LLM-powered) |
 | `/testurl` | main | Test URL extraction |
+| `!wrapped` | soupy.cogs.wrapped | Post the server's Wrapped deck in this channel with the Open my Wrapped button (owner) |
+| `/<WRAPPED_COMMAND>` | soupy.cogs.wrapped | The server's Wrapped deck again, privately, with the Open button; only in `WRAPPED_GUILD_IDS` |
 
 Image generation posts the result with a `SDRemixView` control panel — Remix, R-Fancy, R-Keyword, Fancy, Edit, Wide, Tall, and Outpaint buttons.
 
@@ -250,6 +254,7 @@ Under `data/`:
 - `data/self_md/guild_<id>_self.json` — Soupy's memory per guild; `guild_<id>.md` + `_core.md` + `_anchor.md` are views rendered from it (`_archive.md` and `v1_backup/` hold the retired reflection's files)
 - `data/musings_archive.jsonl` — musings history
 - `data/musings_daily_state.json` — today's rolled musing time + whether the day has been handled
+- `data/wrapped/<year>/` — that year's Wrapped: the scripts that build the decks from the archive, the rendered slides, `wrapped.json` (what `WRAPPED_DIR` points at) and `RUNBOOK.md` for the next year. Real members' stats and quotes, so it stays under ignored `data/`
 - `data/profile_nightly_state.json` — local date the nightly profile refresh was last queued
 - `data/daily_post_history.json` / `daily_post_schedule.json` — daily-post state
 - `data/bluesky_engage_history.json` / `bluesky_schedule.json` — Bluesky engagement state
@@ -298,6 +303,7 @@ Roughly 212 quadrillion possible keyword combinations.
 - The dashboard API sends Discord IDs as strings. A browser reads a JSON number as a double and corrupts a snowflake, which broke every member filter in the old explorer. `tests/test_web_browse.py` checks it.
 - The panel reads page code (`web/static/`, `web/templates/`) from disk on every load, but `web/app.py` and `web/services/` only when it starts. After a change to both, the page is ahead of the server until the panel restarts. The Model & Personality tab says so instead of breaking.
 - A chat-model switch from the panel stops the bot, unloads and loads in LM Studio, writes `.env-stable`, then starts the bot. `CONTEXT_WINDOW_TOKENS` is the chat prompt budget, not the context length the model is loaded with; the budget has to stay under it. `tests/fake_lm_studio.py` stands in for LM Studio in tests and for trying the panel by hand.
+- Commands offered in only a few servers (Wrapped's) are added to the tree per guild. `on_ready` syncs each guild with exactly what the tree holds for it, which also removes stale guild copies of global commands; don't go back to clearing every guild.
 - A Flux button click after a restart is handled by a blank template view. It reads the prompt, seed and size from the message and the rest (source image, strength, original prompt) from the picture's row in `media/images/index.jsonl`, found by the attachment's filename. Button `custom_id`s must not change: Discord stores them on every posted message. `tests/flux_fakes.py` has the stand-ins for testing the cog; `tests/test_flux_buttons.py` clicks with a blank view.
 - `flux_server.py` is its own process. A change to it or to a server-side `FLUX_*` setting needs the Flux server restarted (the panel's Flux server card, or by hand); restarting the bot does not touch it. To try a change with real generations, run a second server on a spare port (`FLUX_SERVER_PORT=14942 .venv/bin/python flux_server.py`).
 - The `.env-stable` file accumulates timestamped backups (`.env-stable.bak.*`) on every web-UI save — safe to clean up old ones.
