@@ -149,3 +149,64 @@ def test_recent_texts_reads_each_history_bucket():
     assert bluesky._recent_texts(history, "comments", "comment") == ["c"]
     assert bluesky._recent_texts(history, "reposts", "commentary") == ["d"]
     assert bluesky._recent_texts({}, "posts", "text") == []
+
+
+# ---------------------------------------------------------------------------
+# Worn words: the habits the per-draft rules don't see
+# ---------------------------------------------------------------------------
+
+RECENT = [
+    "the senator calls it reform while the donors write the bill",
+    "a convenient time to discover fiscal discipline",
+    "the agency found the money while the shelters closed",
+    "a convenient excuse for a raise nobody voted on",
+]
+
+
+def test_words_soupy_keeps_reaching_for_are_worn():
+    assert slop.worn_words("a convenient memo while the plant closed", RECENT) == ["convenient", "while"]
+    assert slop.worn_words("the plant closed on a friday", RECENT) == []
+
+
+def test_a_word_the_post_itself_uses_is_the_subject_not_a_habit():
+    assert slop.worn_words("the senator lied again", ["the senator voted no", "the senator skipped it"]) == ["senator"]
+    assert (
+        slop.worn_words(
+            "the senator lied again",
+            ["the senator voted no", "the senator skipped it"],
+            source="senator admits the vote was bought",
+        )
+        == []
+    )
+
+
+def test_ranking_counts_worn_words_against_a_draft():
+    fresh, worn = "the shelters closed in march", "a convenient closure while rents rose"
+    ranked = slop.rank_candidates([worn, fresh], RECENT)
+    assert ranked[0] == (fresh, [])
+    assert ranked[1][1] == ["stock word: convenient", "stock word: while"]
+
+
+def test_stock_words_count_every_time_unless_the_post_uses_them():
+    assert slop.stock_words("a convenient memo, quietly filed") == ["convenient", "quietly"]
+    assert slop.stock_words("the owners got paid while the riders waited") == ["while"]
+    assert slop.stock_words("the memo was filed on time") == []
+    assert slop.stock_words("a convenient memo", source="how convenient for the mayor") == []
+    assert slop.rank_candidates(["a convenient memo"])[0][1] == ["stock word: convenient"]
+
+
+def test_the_prompt_doesnt_name_the_stock_words():
+    # Naming a word to a small model puts it in the draft.
+    assert not any(word in slop.SLOP_RULES for word in slop.STOCK_WORDS)
+
+
+def test_rather_than_is_a_contrast_setup():
+    assert slop.slop_tells("the brand was a tool for power rather than a policy choice.") == ["contrast setup"]
+
+
+def test_a_possessive_is_the_same_word():
+    recent = ["trump signed it", "trump vetoed it"]
+    assert slop.worn_words("trump lied", recent) == ["trump"]
+    assert slop.worn_words("trump lied", recent, source="Trump's Cuba story unravels") == []
+    assert slop.worn_words("the workers' fund", ["workers lost", "workers struck"]) == ["workers"]
+    assert slop.stock_words("the mayor's convenient memo", source="how convenient’s that") == []

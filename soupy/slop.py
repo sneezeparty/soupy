@@ -21,7 +21,13 @@ them on prose without re-tuning: a paragraph is allowed more.
 
 Repetition is the tell this model falls into hardest, so
 :func:`repeats_opener` compares a draft's first few words against what Soupy
-already posted ("it is funny how ..." opened three of its last six posts).
+already posted ("it is funny how ..." opened three of its last six posts), and
+:func:`worn_words` finds the words it keeps leaning on: by December 2026
+"convenient" was in 20 of its 174 Bluesky posts and "while" in 46, nearly
+always as "x does this while quietly doing that". The stock words
+(:data:`STOCK_WORDS`) count against a draft every time, the rest only once
+they show up in two of his recent posts. The prompt doesn't name them: told
+"don't say convenient", a 12b model says convenient.
 
 Adapted from the stop-slop skill by Hardik Pandya (MIT), trimmed to the tells
 that fit in 300 characters.
@@ -54,10 +60,11 @@ SLOP_RULES = (
     "name who did it.\n"
     "- no before/after arcs ('before x, they y') and no chains ('x becomes y, y becomes z').\n"
     "- anchor it: a name, a number, the actual thing that happened. a true but generic line is still slop.\n"
-    "- don't open the way you opened your last post. vary the shape and the length.\n"
+    "- don't open the way you opened your last post, and don't reach for the words you keep using. "
+    "vary the shape and the length.\n"
     "the test: would a tired person type this to a friend, or does it sound like it's being presented?\n"
     "these are rules about shape, not about what you think. your politics, your targets and your anger "
-    "stay exactly as they are. say the same thing, in fewer and plainer words.\n"
+    "stay as they are, untouched. say the same thing, in fewer and plainer words.\n"
 )
 
 _WORD = r"(?<!\w){}(?!\w)"
@@ -74,7 +81,7 @@ _TELLS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
         re.compile(
             r"\b(?:is|are|was|were|it'?s|that'?s)?\s*(?:not|isn'?t|aren'?t|wasn'?t)\s+(?:about\s+)?[^.,;]{2,45}[,;]\s*"
             r"(?:it'?s|it is|they'?re|but|that'?s)\b|\bthe\s+(?:question|problem|issue|answer|point)\s+"
-            r"(?:isn'?t|is not)\b",
+            r"(?:isn'?t|is not)\b|\brather\s+than\b",
             re.I,
         ),
     ),
@@ -243,11 +250,71 @@ def repeats_opener(text: str, recent: Iterable[str], words: int = 3) -> bool:
     return any(opener(previous, words) == head for previous in recent if previous)
 
 
-def rank_candidates(candidates: Sequence[str], recent: Iterable[str] = ()) -> List[Tuple[str, List[str]]]:
+# Words too common to be a habit: grammar, and the ones any sentence needs.
+# "while", "always", "exactly" and the like are left out on purpose: those are habits.
+_COMMON = frozenset(
+    """
+    about after again also another because been before being both could does doing done each even
+    every from have having here into it's just like made make makes many more most much must need
+    only other over same says should some still such than that that's their them then there these
+    they they're thing things this those through very want wants were what when where which with
+    would your
+    """.split()
+)
+_TOKEN = re.compile(r"[a-z][a-z']+")
+
+
+def _tokens(text: str) -> List[str]:
+    """Lower-case words, with "trump's" and "workers'" counted as "trump" and "workers"."""
+    out = []
+    for word in _TOKEN.findall((text or "").lower().replace("’", "'")):
+        if word.endswith("'s"):
+            word = word[:-2]
+        out.append(word.rstrip("'"))
+    return out
+
+
+def _words(text: str) -> set:
+    return {w for w in _tokens(text) if len(w) >= 4 and w not in _COMMON}
+
+
+# Words Soupy wore out on Bluesky (see the module docstring). Always a tell,
+# unless the post being answered uses the word itself.
+# "while" joined after the second dry run on 2026-12-27, when it was in 9 of
+# 15 drafts, always as "the rich get x while the public pays y".
+STOCK_WORDS = frozenset({"convenient", "conveniently", "quietly", "exactly", "while"})
+
+
+def stock_words(text: str, source: str = "") -> List[str]:
+    """The :data:`STOCK_WORDS` in a draft, leaving out any the source uses itself."""
+    exempt = set(_tokens(source))
+    return sorted(w for w in set(_tokens(text)) if w in STOCK_WORDS and w not in exempt)
+
+
+def worn_words(text: str, recent: Iterable[str], source: str = "", min_uses: int = 2) -> List[str]:
+    """Words in this draft that Soupy already used in ``min_uses`` or more of its recent posts.
+
+    A word the post being answered uses itself (``source``: the post, or the
+    article) is the subject, not a habit, so it never counts: replying about
+    Trump three times in a row is fine, calling three things "convenient" isn't.
+    """
+    counts: dict = {}
+    for previous in recent:
+        for word in _words(previous):
+            counts[word] = counts.get(word, 0) + 1
+    exempt = _words(source)
+    return sorted(w for w in _words(text) if counts.get(w, 0) >= min_uses and w not in exempt)
+
+
+def rank_candidates(
+    candidates: Sequence[str], recent: Iterable[str] = (), source: str = ""
+) -> List[Tuple[str, List[str]]]:
     """Sort drafts by how much slop they carry, cleanest first, keeping the original order within a tie.
 
-    A repeated opener counts as one more tell, so a clean-but-familiar line
-    loses to an equally clean one that starts differently.
+    A repeated opener counts as one more tell, and so does each stock word
+    (:func:`stock_words`) and each word Soupy has worn out lately
+    (:func:`worn_words`), so a clean-but-familiar line loses to
+    an equally clean one that starts and sounds different.
     """
     previous = [p for p in recent if p]
     scored: List[Tuple[int, int, str, List[str]]] = []
@@ -255,6 +322,9 @@ def rank_candidates(candidates: Sequence[str], recent: Iterable[str] = ()) -> Li
         tells = slop_tells(candidate)
         if repeats_opener(candidate, previous):
             tells = tells + ["repeats a recent opener"]
+        stock = stock_words(candidate, source)
+        tells = tells + [f"stock word: {w}" for w in stock]
+        tells = tells + [f"worn word: {w}" for w in worn_words(candidate, previous, source) if w not in stock]
         scored.append((len(tells), position, candidate, tells))
     scored.sort(key=lambda row: (row[0], row[1]))
     return [(candidate, tells) for _count, _position, candidate, tells in scored]
@@ -262,8 +332,11 @@ def rank_candidates(candidates: Sequence[str], recent: Iterable[str] = ()) -> Li
 
 __all__ = [
     "SLOP_RULES",
+    "STOCK_WORDS",
     "opener",
     "rank_candidates",
     "repeats_opener",
     "slop_tells",
+    "stock_words",
+    "worn_words",
 ]

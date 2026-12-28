@@ -39,6 +39,18 @@ Gotchas:
   blocks of the three prompts and are deliberately untouched by them.
 * og:image fetching honours its own UA list and recompresses oversized
   thumbnails — see the per-image WARNING-level logs for fetch failures.
+* Each draft gets a different way in (``REPLY_MOVES`` / ``POST_MOVES``, each
+  with a made-up example of its shape) as the last thing in its prompt, and sees
+  Soupy's last few posts, because left alone the model writes "x does this
+  while quietly doing that" every time. The slop check also counts his stock
+  words and the words he has worn out lately (``soupy.slop``). When none of the
+  three drafts comes back clean, ``_write_drafts`` writes three more.
+* Nothing goes out that failed its check: a reply or quote every draft of which
+  fails the sanity check, or a post every draft of which fails the fact-check,
+  is skipped, not posted anyway. A draft is cut only at a sentence end. An
+  article with under ``MIN_ARTICLE_CHARS`` of text (a paywall) isn't posted.
+* Posts older than ``MAX_POST_AGE_HOURS`` aren't replied to or quoted.
+* The posting window and the daily counts follow ``TIMEZONE``.
 """
 
 from __future__ import annotations
@@ -52,7 +64,7 @@ import re as _re
 from datetime import datetime, timedelta, timezone
 from html import unescape as _unescape_html
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import aiohttp
 import discord
@@ -311,6 +323,8 @@ ORIGINAL_POST_SYSTEM = (
     "- do not address readers — no second-person ('you', 'your').\n\n"
     "HARD RULES:\n"
     "- do NOT invent numbers, dollar amounts, or statistics not in the article.\n"
+    "- state as fact only what the article says: who gets money, who pays, what a bill does. "
+    "when the article doesn't say who profits, ask it as a question instead of asserting it.\n"
     "- do NOT include ANY meta commentary, labels, headers, or reasoning.\n"
     "  output ONLY the post text itself, nothing else.\n"
     "- do NOT mention being a bot or AI. you are a person.\n"
@@ -321,29 +335,43 @@ ORIGINAL_POST_SYSTEM = (
     "- the link will be attached as a card, so do NOT include the URL in your text.\n\n" + SLOP_RULES
 )
 
+# Strict on facts, loose on opinion. The lenient version ("could a reader say
+# that's a take on what I read?") passed all of a dry run's drafts about chip
+# "subsidies" for a story about a chip bill: the model writes the usual story
+# about money and power, and the check took it as a take. Listing the claims
+# first makes the model look for each one.
 FACT_CHECK_SYSTEM = (
-    "You are checking whether a proposed Bluesky post is factually grounded "
-    "in the article it's about. The post is COMMENTARY, not a summary — "
-    "opinion, framing, sarcasm, irony, and editorial takes are EXPECTED and FINE.\n\n"
-    "Your ONLY job is to catch factual errors. Specifically:\n\n"
-    "FAIL the post (INACCURATE) if it:\n"
-    "- Invents numbers, dollar amounts, dates, names, or quotes not in the article\n"
-    "- Gets who-did-what wrong (wrong actor, wrong target, swapped roles)\n"
-    "- States an event or action that the article does not describe\n"
-    "- Directly contradicts something the article says\n"
-    "- Attributes a position or statement to someone the article doesn't attribute it to\n\n"
-    "PASS the post (ACCURATE) if it:\n"
-    "- Offers an opinion, judgment, or emotional reaction to what the article describes\n"
-    "- Frames the story through a political, economic, or moral lens\n"
-    "- Uses sarcasm, irony, or rhetorical exaggeration to make a point\n"
-    "- Connects the article to a broader pattern, system, or power dynamic\n"
-    "- Draws a reasonable inference from facts that ARE in the article\n"
-    "- Is critical, snarky, or one-sided — bias is allowed, invention is not\n\n"
-    "The test is simple: could a reader of the article say 'yes, that's a take on "
-    "what I just read' — even if they disagree with the take? If yes, ACCURATE.\n"
-    "Only fail it if the post would make a reader say 'wait, the article didn't say that.'\n\n"
-    "Return ACCURATE or INACCURATE followed by a brief reason."
+    "You are checking a proposed Bluesky post against the article it's about. The post is "
+    "commentary: opinion, anger, sarcasm and a political lens are fine. Its facts must come "
+    "from the article.\n\n"
+    "1. List every factual claim the post makes, one per line. A factual claim is anything "
+    "stated as having happened or being true: who did what, who gets money and who pays it, "
+    "what a bill or policy does, numbers, names, and motives stated as fact.\n"
+    "2. After each claim write IN ARTICLE or NOT IN ARTICLE. A claim is in the article only if "
+    "the article says it or it follows directly from what the article says. Something that is "
+    "usually true, or probably true, but that this article doesn't say is NOT IN ARTICLE.\n"
+    "3. On the last line write ACCURATE if every claim is in the article, otherwise INACCURATE.\n\n"
+    "Opinion is not a claim: a judgment ('this is cowardly'), what someone should do, a "
+    "question, or a joke nobody would read as a report. Leave those out of the list."
 )
+
+
+def _fact_check_verdict(result: str) -> Tuple[bool, str]:
+    """(passed, reason) from a fact-check: the verdict on its last line that has one.
+
+    No verdict at all fails: a post the check couldn't judge isn't posted. The
+    reason is the first claim marked NOT IN ARTICLE, else the verdict line.
+    """
+    lines = [ln.strip() for ln in (result or "").splitlines() if ln.strip()]
+    missing = next((ln for ln in lines if "NOT IN ARTICLE" in ln.upper()), "")
+    for line in reversed(lines):
+        upper = line.upper()
+        if "INACCURATE" in upper:
+            return False, missing or line
+        if "ACCURATE" in upper:
+            return True, line
+    return False, missing or "no verdict"
+
 
 SEARCH_QUERY_FOR_POST_SYSTEM = (
     "Generate 3 search queries to find interesting recent news.\n\n"
@@ -357,7 +385,7 @@ SEARCH_QUERY_FOR_POST_SYSTEM = (
     "- You want BREAKING NEWS, not listicles, forums, or opinion blogs.\n"
     "- Each query should target a SPECIFIC recent event, not a broad topic.\n"
     "- Use words like 'breaking', 'announced', 'report', 'revealed', 'investigation'.\n"
-    "- The current year is 2026. Include '2026' in at least one query.\n"
+    "- Today is {today}. Include the year in at least one query.\n"
     "- Do NOT search for random crime stories, celebrity gossip, or sports.\n"
     "- Do NOT use vague terms like 'controversies', 'breakthroughs this week'.\n\n"
     "3-6 words each, one per line, nothing else."
@@ -369,12 +397,17 @@ SEARCH_QUERY_FOR_POST_SYSTEM = (
 # ---------------------------------------------------------------------------
 
 
+# The engines that answer a news search from this machine, as /soupysearch uses them
+# (Bing News works; DuckDuckGo's own news has blocked the bot since Oct 2026).
+NEWS_BACKENDS = "bing,yahoo,duckduckgo"
+
+
 async def _ddg_search(query: str, timelimit: str = "d", max_results: int = 8) -> List[Dict]:
-    """DuckDuckGo NEWS search. Falls back to text search if news returns nothing."""
+    """News search (``NEWS_BACKENDS``). Falls back to text search (``SEARCH_BACKENDS``) if news returns nothing."""
 
     def _sync():
         with DDGS() as ddg:
-            raw = list(ddg.news(query, timelimit=timelimit, max_results=max_results))
+            raw = list(ddg.news(query, timelimit=timelimit, max_results=max_results, backend=NEWS_BACKENDS))
             for r in raw:
                 if "url" in r and "href" not in r:
                     r["href"] = r["url"]
@@ -388,8 +421,11 @@ async def _ddg_search(query: str, timelimit: str = "d", max_results: int = 8) ->
             return results
 
         def _sync_text():
+            kwargs: Dict[str, Any] = {"timelimit": timelimit, "max_results": max_results}
+            if settings.search_backends:
+                kwargs["backend"] = settings.search_backends
             with DDGS() as ddg:
-                return list(ddg.text(query, timelimit=timelimit, max_results=max_results))
+                return list(ddg.text(query, **kwargs))
 
         return await asyncio.wait_for(asyncio.to_thread(_sync_text), timeout=15)
     except (asyncio.TimeoutError, Exception):
@@ -809,14 +845,14 @@ def _read_env_value(key: str, default: str = "") -> str:
     return os.getenv(key, default)
 
 
-def _drop_slop(candidates: List[str], recent: List[str], label: str) -> List[str]:
+def _drop_slop(candidates: List[str], recent: List[str], label: str, source: str = "") -> List[str]:
     """Keep the candidates carrying the fewest AI tells (see :mod:`soupy.slop`), for the judge to choose between.
 
     The judge picks on substance and can't see shape, so this runs first. It
     never returns nothing: when every candidate has tells, the least sloppy
     ones go through and the log says what they were.
     """
-    ranked = rank_candidates(candidates, recent)
+    ranked = rank_candidates(candidates, recent, source)
     if not ranked:
         return list(candidates)
     for text, tells in ranked:
@@ -829,6 +865,220 @@ def _drop_slop(candidates: List[str], recent: List[str], label: str) -> List[str
     elif len(kept) < len(ranked):
         logger.info("🦋   %s: %d of %d drafts came back clean", label, len(kept), len(ranked))
     return kept
+
+
+# Lines the model sometimes writes around a draft instead of in it.
+_META_PREFIXES = (
+    "who's ",
+    "who is ",
+    "the post ",
+    "the article ",
+    "the author ",
+    "context:",
+    "reply:",
+    "post:",
+    "note:",
+    "analysis:",
+    "reasoning:",
+    "subject:",
+    "commentary:",
+)
+# Bluesky allows 300 characters; leave a margin.
+MAX_DRAFT_CHARS = 295
+
+
+_QUOTE_PAIRS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+
+
+def _unwrap_quotes(text: str) -> str:
+    """Take off quote marks wrapped around the whole draft, and only those.
+
+    Stripping every quote off both ends took the closing quote of a draft that
+    ends on one ('the peace of "no new wars."' lost its last mark) and the
+    apostrophe of one ending "workers'".
+    """
+    while len(text) >= 2 and text[0] in _QUOTE_PAIRS and text[-1] == _QUOTE_PAIRS[text[0]]:
+        inner = text[1:-1]
+        # '"a" and "b"' is two quotes, not one wrapped draft. Single quotes are
+        # unwrapped anyway: inside, they're apostrophes ("'they're right'").
+        if text[0] in '"“' and (text[0] in inner or _QUOTE_PAIRS[text[0]] in inner):
+            break
+        text = inner.strip()
+    return text
+
+
+def _finish_draft(raw: str, min_chars: int = 15, limit: int = MAX_DRAFT_CHARS) -> str:
+    """One draft, cleaned for posting, or "" when there is nothing postable.
+
+    Drops label lines ("reply: ..."), turns dashes into commas, and cuts an
+    over-long draft at the last sentence that fits. A draft with no sentence end
+    inside the limit is dropped rather than cut mid-thought: cutting at a space
+    published "...because that is where the" on 2026-10-10.
+    """
+    text = _unwrap_quotes((raw or "").strip())
+    lines = [ln.strip() for ln in text.split("\n")]
+    text = " ".join(ln for ln in lines if ln and not ln.lower().startswith(_META_PREFIXES))
+    text = text.replace("—", ",").replace("–", ",").replace(" - ", ", ").strip()
+    if len(text) > limit:
+        end = max(text.rfind(mark, 0, limit) for mark in ".!?")
+        text = text[: end + 1].strip() if end >= 0 else ""
+    return text if len(text) >= min_chars else ""
+
+
+# Ways into a draft, each with a made-up example of its shape on an unrelated
+# subject. Each draft gets a different one, because left to choose, the model
+# writes the same "x does this while quietly doing that" every time; tacked on
+# as a last line, it ignored them (a "pointed question" with no question in it),
+# so the angle and its example come last, as the instruction. These vary the
+# shape only; the stance is in the system prompts.
+REPLY_MOVES = (
+    ("a dry joke about it. deadpan, no setup.", "great, the toll booth on the bike path finally pays for itself."),
+    (
+        "one pointed question the people in the post would hate to answer.",
+        "so who signed off on paying the same consultant twice?",
+    ),
+    ("a blunt verdict in under ten words, then stop.", "that's a pay cut with a press release."),
+    (
+        "the one detail in the post that gives the game away, and what it gives away.",
+        "they posted the layoffs at 5pm on a friday. they knew.",
+    ),
+    ("who pays for this, named plainly.", "bus riders pay for the new stadium. the owners pay nothing."),
+    ("agree with the post and push it one step further.", "and the same board voted itself a raise in march."),
+    (
+        "plain disbelief or anger, the way a person would say it out loud.",
+        "they cut school lunches and bought a second drone. unreal.",
+    ),
+)
+POST_MOVES = (
+    (
+        "what caught your eye about it, in plain words.",
+        "the water board found the missing money a day after the rate hike passed.",
+    ),
+    ("a dry joke about it.", "good to see the parking app finally charging for the free lot."),
+    ("take a side and say it flatly.", "the nurses are right and the hospital should pay them."),
+    ("the one absurd detail, named.", "the safety report was eleven pages and four of them were the logo."),
+    ("one pointed question about it.", "who at the county thought a $9 million fountain would fix the bus routes?"),
+    ("who pays for this, named plainly.", "renters pay for this tax break. the developers keep it."),
+)
+
+
+def _angle(move: Tuple[str, str]) -> str:
+    """The end of a drafting prompt: the angle for this draft and an example of its shape."""
+    how, example = move
+    return (
+        f"\n\nYOUR ANGLE THIS TIME: {how}\n"
+        f'the shape of it, from a made-up post about something else: "{example}"\n'
+        "borrow the shape only. yours is about this post, in your own words.\n"
+        "OUTPUT THE TEXT ONLY. No labels, no headers, no analysis, no reasoning."
+    )
+
+
+async def _write_drafts(
+    system: str,
+    prompt: str,
+    moves: Sequence[Tuple[str, str]],
+    label: str,
+    recent: List[str],
+    source: str = "",
+    min_chars: int = 15,
+    spare: Optional[List[str]] = None,
+) -> List[str]:
+    """Up to three drafts with the fewest AI tells, each from a different angle.
+
+    Writes three; when none of them comes back clean (every draft had "is
+    just", a stock word or another tell, as in most of December's dry run),
+    writes three more from the angles not yet used, a little hotter. Returns
+    [] when the model gave nothing postable. The drafts left out go into
+    ``spare``, cleanest first, when a list is given: a true draft with one tell
+    beats no post when every clean one fails the fact-check.
+    """
+    order = random.sample(list(moves), len(moves))
+    drafts: List[str] = []
+    for round_no, temperature in enumerate((0.65, 0.8)):
+        for move in order[round_no * 3 : round_no * 3 + 3]:
+            text = _finish_draft(
+                await _llm_call(system, prompt + _angle(move), temperature=temperature, max_tokens=2048),
+                min_chars=min_chars,
+            )
+            if text:
+                drafts.append(text)
+                logger.info("🦋   %s draft (%s): %s", label, move[0].split(".")[0], text[:100])
+        if any(not tells for _text, tells in rank_candidates(drafts, recent, source)):
+            break
+        if round_no == 0 and len(order) > 3:
+            logger.info("🦋   %s: no clean draft, writing more from other angles", label)
+    if not drafts:
+        return []
+    kept = _drop_slop(drafts, recent, label, source=source)[:3]
+    if spare is not None:
+        spare.extend(text for text, _tells in rank_candidates(drafts, recent, source) if text not in kept)
+    return kept
+
+
+# Posts this old aren't worth a reply: search "top" results and reposts in the
+# timeline can be months old (it replied to a 5-week-old post on 2026-11-21).
+MAX_POST_AGE_HOURS = 48
+# Less article text than this is a paywall or a failed fetch: a headline's
+# worth, and a post written from it (and fact-checked against it) guesses.
+MIN_ARTICLE_CHARS = 400
+
+
+def _post_age_hours(post: Dict[str, Any], now: Optional[datetime] = None) -> Optional[float]:
+    """How old a post is, from when Bluesky indexed it (its own createdAt if not). None when unknown."""
+    stamp = post.get("indexedAt") or (post.get("record") or {}).get("createdAt")
+    if not stamp:
+        return None
+    try:
+        when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return ((now or datetime.now(timezone.utc)) - when).total_seconds() / 3600
+
+
+def _local_tz():
+    """The bot's TIMEZONE, for the posting window and the daily counts."""
+    import pytz
+
+    try:
+        return pytz.timezone(settings.timezone)
+    except Exception:
+        return pytz.timezone("US/Pacific")
+
+
+def _local_day(ts: str) -> Optional[str]:
+    """The local date (YYYY-MM-DD) of a stored UTC timestamp, or None."""
+    try:
+        when = datetime.fromisoformat(ts)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(_local_tz()).date().isoformat()
+
+
+def _today_local() -> str:
+    return datetime.now(_local_tz()).date().isoformat()
+
+
+def _recent_own_posts(history: Dict[str, Any], limit: int = 8) -> List[str]:
+    """Everything Soupy wrote lately (replies, posts, quote-posts), newest last, for the repetition checks."""
+    rows: List[Tuple[str, str]] = []
+    for bucket, field in (("comments", "comment"), ("posts", "text"), ("reposts", "commentary")):
+        for entry in history.get(bucket) or []:
+            if isinstance(entry, dict) and entry.get(field):
+                rows.append((str(entry.get("ts") or ""), str(entry[field])))
+    rows.sort(key=lambda row: row[0])
+    return [text for _ts, text in rows[-limit:]]
+
+
+def _recent_block(history: Dict[str, Any], limit: int = 5) -> str:
+    recent = _recent_own_posts(history, limit)
+    if not recent:
+        return ""
+    lines = "\n".join(f"- {t}" for t in recent)
+    return f"YOUR LAST FEW POSTS (don't reuse their words, openings or shape):\n{lines}\n"
 
 
 def _engaged_uris(history: Dict[str, Any]) -> set:
@@ -884,7 +1134,7 @@ def _save_history(h: Dict[str, Any]) -> None:
 
 def _reset_daily_if_needed(h: Dict[str, Any]) -> None:
     """Reset daily counters if the date has changed."""
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today = _today_local()
     if h.get("last_date") != today:
         h["follows_today"] = []
         h["likes_today"] = []
@@ -940,6 +1190,27 @@ class BlueskyClient:
     def did(self) -> Optional[str]:
         return self._did
 
+    async def _get(self, endpoint: str, params: Dict[str, str], timeout: int = 15) -> Optional[Dict]:
+        """GET an XRPC read, or None. A refusal is logged, so "no posts found" isn't a mystery."""
+        if not await self.auth():
+            return None
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.get(
+                    f"{BSKY_BASE}/{endpoint}",
+                    params=params,
+                    headers=self._headers(),
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as r:
+                    if r.status != 200:
+                        body = await r.text()
+                        logger.warning("🦋 %s answered HTTP %d: %s", endpoint, r.status, body[:120])
+                        return None
+                    return await r.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logger.warning("🦋 %s failed: %s", endpoint, exc.__class__.__name__)
+            return None
+
     def _headers(self) -> Dict[str, str]:
         return {
             "Authorization": f"Bearer {self._token}",
@@ -949,84 +1220,25 @@ class BlueskyClient:
 
     async def get_timeline(self, limit: int = 30) -> List[Dict]:
         """Get posts from accounts we follow."""
-        token = await self.auth()
-        if not token:
-            return []
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                f"{BSKY_BASE}/app.bsky.feed.getTimeline",
-                params={"limit": str(limit)},
-                headers=self._headers(),
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as r:
-                if r.status != 200:
-                    return []
-                data = await r.json()
-        return [item.get("post", {}) for item in data.get("feed", [])]
+        data = await self._get("app.bsky.feed.getTimeline", {"limit": str(limit)})
+        return [item.get("post", {}) for item in (data or {}).get("feed", [])]
 
     async def search_posts(self, query: str, sort: str = "top", limit: int = 10) -> List[Dict]:
-        token = await self.auth()
-        if not token:
-            return []
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                f"{BSKY_BASE}/app.bsky.feed.searchPosts",
-                params={"q": query, "sort": sort, "limit": str(limit)},
-                headers=self._headers(),
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as r:
-                if r.status != 200:
-                    return []
-                data = await r.json()
-        return data.get("posts", [])
+        data = await self._get("app.bsky.feed.searchPosts", {"q": query, "sort": sort, "limit": str(limit)})
+        return (data or {}).get("posts", [])
 
     async def get_trending(self) -> List[str]:
-        token = await self.auth()
-        if not token:
-            return []
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                f"{BSKY_BASE}/app.bsky.unspecced.getTrendingTopics",
-                headers=self._headers(),
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as r:
-                if r.status != 200:
-                    return []
-                data = await r.json()
-        return [t["topic"] for t in data.get("topics", []) if t.get("topic")]
+        data = await self._get("app.bsky.unspecced.getTrendingTopics", {}, timeout=10)
+        return [t["topic"] for t in (data or {}).get("topics", []) if t.get("topic")]
 
     async def get_thread(self, uri: str, depth: int = 6) -> Optional[Dict]:
-        token = await self.auth()
-        if not token:
-            return None
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                f"{BSKY_BASE}/app.bsky.feed.getPostThread",
-                params={"uri": uri, "depth": str(depth), "parentHeight": "0"},
-                headers=self._headers(),
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as r:
-                if r.status != 200:
-                    return None
-                data = await r.json()
-        return data.get("thread")
+        data = await self._get("app.bsky.feed.getPostThread", {"uri": uri, "depth": str(depth), "parentHeight": "0"})
+        return (data or {}).get("thread")
 
     async def get_author_feed(self, did: str, limit: int = 10) -> List[Dict]:
         """Get recent posts by a specific author."""
-        token = await self.auth()
-        if not token:
-            return []
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                f"{BSKY_BASE}/app.bsky.feed.getAuthorFeed",
-                params={"actor": did, "limit": str(limit)},
-                headers=self._headers(),
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as r:
-                if r.status != 200:
-                    return []
-                data = await r.json()
-        return [item.get("post", {}) for item in data.get("feed", [])]
+        data = await self._get("app.bsky.feed.getAuthorFeed", {"actor": did, "limit": str(limit)})
+        return [item.get("post", {}) for item in (data or {}).get("feed", [])]
 
     async def create_reply(
         self, text: str, parent_uri: str, parent_cid: str, root_uri: str, root_cid: str
@@ -1044,6 +1256,7 @@ class BlueskyClient:
                 "parent": {"uri": parent_uri, "cid": parent_cid},
             },
             "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "langs": ["en"],
         }
 
         async with aiohttp.ClientSession() as s:
@@ -1127,6 +1340,7 @@ class BlueskyClient:
                 "record": {"uri": quote_uri, "cid": quote_cid},
             },
             "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "langs": ["en"],
         }
 
         async with aiohttp.ClientSession() as s:
@@ -1189,6 +1403,7 @@ class BlueskyClient:
             "$type": "app.bsky.feed.post",
             "text": text,
             "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "langs": ["en"],
         }
 
         # Add link card embed if URL provided
@@ -1302,12 +1517,9 @@ class BlueskyEngageCog(commands.Cog):
         for k, v in kwargs.items():
             bsky[k] = v
         # Always refresh counts from history
-        today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        bsky["replies_today"] = sum(
-            1 for c in self.history.get("comments", []) if c.get("ts", "").startswith(today_iso)
-        )
-        bsky["posts_today"] = sum(1 for p in self.history.get("posts", []) if p.get("ts", "").startswith(today_iso))
-        bsky["reposts_today"] = sum(1 for r in self.history.get("reposts", []) if r.get("ts", "").startswith(today_iso))
+        today = _today_local()
+        for key, bucket in (("replies_today", "comments"), ("posts_today", "posts"), ("reposts_today", "reposts")):
+            bsky[key] = sum(1 for e in self.history.get(bucket, []) if _local_day(e.get("ts", "")) == today)
 
     def _musing_channel_id(self) -> Optional[int]:
         raw = str(settings.musing_channel_id) if settings.musing_channel_id else ""
@@ -1338,6 +1550,9 @@ class BlueskyEngageCog(commands.Cog):
             likes = post.get("likeCount", 0) or 0
             replies = post.get("replyCount", 0) or 0
             if likes < 3 or replies < 1:
+                return
+            age = _post_age_hours(post)
+            if age is None or age > MAX_POST_AGE_HOURS:
                 return
             if likes >= 20:
                 big_candidates.append(post)
@@ -1730,12 +1945,11 @@ class BlueskyEngageCog(commands.Cog):
             rl = rp.get("likeCount", 0) or 0
             reply_lines.append(f"  {ra} ({rl}♥): {rt}")
 
-        thread_context = (
-            f"ORIGINAL POST by {root_author}:\n{root_text}\n{image_context}\n"
-            f"TOP REPLIES ({len(replies)} total):\n" + "\n".join(reply_lines)
-            if reply_lines
-            else "(no replies yet)"
+        # The original post always goes in; only the replies part depends on there being any.
+        replies_part = (
+            f"TOP REPLIES ({len(replies)} total):\n" + "\n".join(reply_lines) if reply_lines else "(no replies yet)"
         )
+        thread_context = f"ORIGINAL POST by {root_author}:\n{root_text}\n{image_context}\n{replies_part}"
 
         # Enrich with web context (linked articles + DDG search)
         enrichment = await self._enrich_post_context(root_post)
@@ -1765,63 +1979,16 @@ class BlueskyEngageCog(commands.Cog):
             f"mention Todd Blanche. If it mentions Hungary, say something about Hungary.\n"
             f"Match the thread's tone. One concrete insight about why it matters.\n"
             f"Do not repeat what others said. No hashtags, no @handles.\n"
-            f"OUTPUT THE REPLY TEXT ONLY. No labels, no headers, no analysis, no reasoning."
+            f"{_recent_block(self.history)}"
         )
 
-        # Generate 3 candidate comments, then pick the best one
-        candidates_list: List[str] = []
-        for i in range(3):
-            candidate = await _llm_call(COMMENT_SYSTEM, user_prompt, temperature=0.65, max_tokens=2048)
-            candidate = candidate.strip("\"'")
-
-            # Strip meta-commentary lines the LLM sometimes outputs
-            clean_lines = []
-            for line in candidate.split("\n"):
-                line_lower = line.strip().lower()
-                if any(
-                    line_lower.startswith(p)
-                    for p in [
-                        "who's ",
-                        "who is ",
-                        "the post ",
-                        "the author ",
-                        "context:",
-                        "reply:",
-                        "note:",
-                        "analysis:",
-                        "reasoning:",
-                        "subject:",
-                    ]
-                ):
-                    continue
-                clean_lines.append(line.strip())
-            candidate = " ".join(ln for ln in clean_lines if ln)
-
-            # Strip em dashes and hyphens used as dashes
-            candidate = candidate.replace("—", ",").replace("–", ",").replace(" - ", ", ")
-
-            # Enforce 300 char limit
-            if len(candidate) > 295:
-                for j in range(280, 0, -1):
-                    if candidate[j] in ".!?":
-                        candidate = candidate[: j + 1]
-                        break
-                else:
-                    candidate = candidate[:295]
-            # Trim to last complete sentence if cut off mid-thought
-            if candidate and candidate[-1] not in ".!?":
-                for j in range(len(candidate) - 1, 0, -1):
-                    if candidate[j] in ".!?":
-                        candidate = candidate[: j + 1]
-                        break
-            candidate = candidate.strip()
-            if len(candidate) < 15:
-                continue
-
-            candidates_list.append(candidate)
-            logger.info("🦋   Candidate %d: %s", i + 1, candidate[:100])
-
-        candidates_list = _drop_slop(candidates_list, _recent_texts(self.history, "comments", "comment"), "Reply")
+        # Drafts, each a different way in, then the judge picks the best one
+        candidates_list = await _write_drafts(
+            COMMENT_SYSTEM, user_prompt, REPLY_MOVES, "Reply", _recent_own_posts(self.history), source=root_text
+        )
+        if not candidates_list:
+            logger.info("🦋 No usable reply drafts")
+            return None
 
         # Have the LLM pick the best one
         judge_listing = ""
@@ -1844,7 +2011,7 @@ class BlueskyEngageCog(commands.Cog):
 
         judge_result = await _llm_call(
             judge_system,
-            f"Original post by {root_author}:\n{root_text}\n\n" f"Candidate replies:\n{judge_listing}",
+            f"Original post by {root_author}:\n{root_text}\n\nCandidate replies:\n{judge_listing}",
             temperature=0.2,
             max_tokens=2048,
         )
@@ -1858,28 +2025,15 @@ class BlueskyEngageCog(commands.Cog):
 
         # Light sanity check for replies — only reject if it contradicts the post
         # or invents specific false claims. Metaphors, satire, and sharp angles are fine.
-        comment = candidates_list[chosen_idx]
-        check_result = await _llm_call(
-            "You are checking a reply for SERIOUS factual errors only.\n\n"
-            "A reply is FINE if it uses metaphor, satire, exaggeration for effect, "
-            "creative interpretation, or sharp political commentary. That's normal.\n\n"
-            "A reply is BAD ONLY if it:\n"
-            "- Invents a specific false claim (a fake statistic, a made-up quote, a wrong name)\n"
-            "- Gets the basic subject of the post completely wrong (confuses who did what)\n"
-            "- Contradicts what the post actually says\n\n"
-            "Return OK if the reply is fine (even if creative/metaphorical).\n"
-            "Return BAD followed by a reason ONLY for serious factual errors.",
-            f"Original post by {root_author}:\n{root_text}\n\n" f"Proposed reply:\n{comment}",
-            temperature=0.1,
-            max_tokens=2048,
-        )
-        if check_result.strip().upper().startswith("BAD"):
-            logger.info("🦋 ⚠ Reply sanity check failed: %s — trying next candidate", check_result.strip()[:80])
-            # Try the other candidates
-            for alt_idx in range(len(candidates_list)):
-                if alt_idx != chosen_idx:
-                    comment = candidates_list[alt_idx]
-                    break
+        # The judge's pick first, then the others; a reply nothing passes isn't posted.
+        comment: Optional[str] = None
+        for idx in [chosen_idx] + [i for i in range(len(candidates_list)) if i != chosen_idx]:
+            if await self._reply_is_sound(root_author, root_text, candidates_list[idx]):
+                comment = candidates_list[idx]
+                break
+        if comment is None:
+            logger.info("🦋 ⚠ Every reply draft failed the sanity check, not replying")
+            return None
 
         logger.info("🦋 ━━━ Best Comment ━━━")
         logger.info("🦋   Post: %s: %s", root_author, root_text[:80])
@@ -1887,6 +2041,27 @@ class BlueskyEngageCog(commands.Cog):
         logger.info("🦋   Length: %d chars", len(comment))
 
         return comment, uri, cid, uri, cid
+
+    async def _reply_is_sound(self, root_author: str, root_text: str, comment: str) -> bool:
+        check_result = await _llm_call(
+            "You are checking a reply for SERIOUS factual errors only.\n\n"
+            "A reply is FINE if it uses metaphor, satire, exaggeration for effect, "
+            "creative interpretation, or sharp political commentary. That's normal.\n\n"
+            "A reply is BAD ONLY if it:\n"
+            "- Invents a specific false claim (a fake statistic, a made-up quote, a wrong name)\n"
+            "- Gets the basic subject of the post completely wrong (confuses who did what)\n"
+            "- Contradicts what the post actually says\n"
+            "- Is about something the post isn't about (reads it as a different topic)\n\n"
+            "Return OK if the reply is fine (even if creative/metaphorical).\n"
+            "Return BAD followed by a reason ONLY for serious factual errors.",
+            f"Original post by {root_author}:\n{root_text}\n\nProposed reply:\n{comment}",
+            temperature=0.1,
+            max_tokens=2048,
+        )
+        if check_result.strip().upper().startswith("BAD"):
+            logger.info("🦋 ⚠ Reply sanity check failed: %s: %s", check_result.strip()[:80], comment[:60])
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # Step 4: Like some good comments
@@ -2131,7 +2306,7 @@ class BlueskyEngageCog(commands.Cog):
         chosen_uri = chosen.get("uri", "")
         chosen_cid = chosen.get("cid", "")
         chosen_author = chosen.get("author", {}).get("displayName", "?")
-        chosen_text = chosen.get("record", {}).get("text", "")[:200]
+        chosen_text = chosen.get("record", {}).get("text", "")
 
         logger.info("🦋 Reposting: %s: %s", chosen_author, chosen_text[:80])
 
@@ -2175,26 +2350,16 @@ class BlueskyEngageCog(commands.Cog):
             f"{self_context}\n"
             f"Post by {chosen_author}:\n{chosen_text}\n{image_context}\n"
             f"{enrichment_block}\n"
+            f"{_recent_block(self.history)}"
             f"Write brief commentary to go with sharing this post. "
             f"200 chars max, lower case, no quotes."
         )
 
-        commentaries: List[str] = []
-        for i in range(3):
-            c = await _llm_call(QUOTE_POST_SYSTEM, user_prompt, temperature=0.65, max_tokens=2048)
-            c = c.strip("\"'")
-            c = c.replace("—", ",").replace("–", ",").replace(" - ", ", ")
-            if len(c) > 200:
-                for j in range(195, 0, -1):
-                    if c[j] in ".!? ":
-                        c = c[: j + 1].rstrip()
-                        break
-                else:
-                    c = c[:200]
-            commentaries.append(c)
-            logger.info("🦋   Quote candidate %d: %s", i + 1, c[:80])
-
-        commentaries = _drop_slop(commentaries, _recent_texts(self.history, "reposts", "commentary"), "Quote")
+        commentaries = await _write_drafts(
+            QUOTE_POST_SYSTEM, user_prompt, REPLY_MOVES, "Quote", _recent_own_posts(self.history), source=chosen_text
+        )
+        if not commentaries:
+            return False, "No usable quote-post drafts", None
 
         # Judge best
         listing = "".join(f"[{i}] {c}\n\n" for i, c in enumerate(commentaries))
@@ -2208,9 +2373,20 @@ class BlueskyEngageCog(commands.Cog):
 
         try:
             idx = int(judge_result.strip()[0])
-            commentary = commentaries[idx] if 0 <= idx < 3 else commentaries[0]
+            if idx < 0 or idx >= len(commentaries):
+                idx = 0
         except (ValueError, IndexError):
-            commentary = commentaries[0]
+            idx = 0
+
+        # Same check as a reply: a quote that misreads the post isn't posted.
+        commentary: Optional[str] = None
+        for check_idx in [idx] + [i for i in range(len(commentaries)) if i != idx]:
+            if await self._reply_is_sound(chosen_author, chosen_text, commentaries[check_idx]):
+                commentary = commentaries[check_idx]
+                break
+        if commentary is None:
+            logger.info("🦋 ⚠ Every quote draft failed the sanity check, not posting")
+            return False, "Every quote draft misread the post", None
 
         await asyncio.sleep(random.uniform(3.0, 6.0))
 
@@ -2337,7 +2513,7 @@ class BlueskyEngageCog(commands.Cog):
         if len(all_results) < 5:
             logger.info("🦋 Only %d from Bluesky, supplementing with DuckDuckGo", len(all_results))
             queries_raw = await _llm_call(
-                SEARCH_QUERY_FOR_POST_SYSTEM,
+                SEARCH_QUERY_FOR_POST_SYSTEM.replace("{today}", datetime.now(_local_tz()).strftime("%B %-d, %Y")),
                 f"{self_context}\nGenerate 3 diverse search queries for today's news.",
                 temperature=0.6,
                 max_tokens=2048,
@@ -2434,6 +2610,9 @@ class BlueskyEngageCog(commands.Cog):
             # URL (e.g. a bit.ly link) only becomes the canonical apnews.com URL
             # once _fetch_article follows the redirect, so this is where a repeat
             # of an already-posted article is actually catchable.
+            if len(content) < MIN_ARTICLE_CHARS:
+                logger.info("🦋   [%d] ⏭ Only %d chars came through, skipping: %s", idx, len(content), title[:60])
+                continue
             if _dedup_url_key(final_url) in posted_url_keys or _norm_title(title) in posted_titles:
                 logger.info("🦋   [%d] ⏭ Already posted, skipping: %s", idx, title[:60])
                 continue
@@ -2553,6 +2732,13 @@ class BlueskyEngageCog(commands.Cog):
                 article_url = full.get("resolved_url") or article_url
             else:
                 return False, f"Could not fetch article content from {article_url[:60]}", None
+            if len(article_content) < MIN_ARTICLE_CHARS:
+                return (
+                    False,
+                    f"Only {len(article_content)} characters of that article came through (a paywall?), "
+                    "not enough to post about",
+                    None,
+                )
 
             article_snippet = article_content[:200]
             logger.info("🦋 ✅ Fetched: %s (%d chars)", article_title[:70], len(article_content))
@@ -2579,60 +2765,25 @@ class BlueskyEngageCog(commands.Cog):
             f"{self_context}\n"
             f"Article: {article_title}\n\n"
             f"Content:\n{article_content[:1500]}\n\n"
+            f"{_recent_block(self.history)}"
             f"Write a SHORT post (1-2 sentences, under 200 chars). "
             f"Lower case, no quotes. Finish your thought. "
             f"Do NOT include the URL — it will be attached as a link card."
         )
 
-        candidates: List[str] = []
-        for i in range(3):
-            c = await _llm_call(ORIGINAL_POST_SYSTEM, post_user, temperature=0.65, max_tokens=2048)
-            c = c.strip("\"'")
-            # Strip meta-commentary lines
-            clean_lines = []
-            for line in c.split("\n"):
-                line_lower = line.strip().lower()
-                if any(
-                    line_lower.startswith(p)
-                    for p in [
-                        "who's ",
-                        "who is ",
-                        "the article ",
-                        "the author ",
-                        "context:",
-                        "post:",
-                        "note:",
-                        "analysis:",
-                        "reasoning:",
-                        "subject:",
-                        "commentary:",
-                    ]
-                ):
-                    continue
-                clean_lines.append(line.strip())
-            c = " ".join(ln for ln in clean_lines if ln)
-            # Strip em dashes and hyphens used as dashes
-            c = c.replace("—", ",").replace("–", ",").replace(" - ", ", ")
-            if len(c) > 295:
-                for j in range(290, 0, -1):
-                    if c[j] in ".!?":
-                        c = c[: j + 1]
-                        break
-                else:
-                    c = c[:295]
-            # Trim to last complete sentence if it ends mid-thought
-            if c and c[-1] not in ".!?":
-                for j in range(len(c) - 1, 0, -1):
-                    if c[j] in ".!?":
-                        c = c[: j + 1]
-                        break
-            c = c.strip()
-            if len(c) < 20:
-                continue  # Too short after trimming, skip this candidate
-            candidates.append(c)
-            logger.info("🦋   Post candidate %d (%d chars): %s", i + 1, len(c), c[:80])
-
-        candidates = _drop_slop(candidates, _recent_texts(self.history, "posts", "text"), "Post")
+        spare: List[str] = []
+        candidates = await _write_drafts(
+            ORIGINAL_POST_SYSTEM,
+            post_user,
+            POST_MOVES,
+            "Post",
+            _recent_own_posts(self.history),
+            source=article_title,
+            min_chars=20,
+            spare=spare,
+        )
+        if not candidates:
+            return False, "No usable post drafts", None
 
         # Judge best
         judge_listing = "".join(f"[{i}] {c}\n\n" for i, c in enumerate(candidates))
@@ -2661,35 +2812,43 @@ class BlueskyEngageCog(commands.Cog):
         except (ValueError, IndexError):
             idx = 0
 
+        async def fact_check(label: str, text: str) -> bool:
+            is_accurate, reason = _fact_check_verdict(
+                await _llm_call(
+                    FACT_CHECK_SYSTEM,
+                    f"Article: {article_title}\n\nArticle content:\n{article_content[:1500]}\n\nProposed post:\n{text}",
+                    temperature=0.1,
+                    max_tokens=2048,
+                )
+            )
+            marker = "✅ PASS" if is_accurate else "⚠ FAIL"
+            logger.info("🦋 Fact-check %s %s: %s — %s", marker, label, text[:60], reason[:100])
+            return is_accurate
+
         # Fact-check ALL candidates upfront so the logs show every verdict,
         # then pick the judge's choice if it passed, else the next ranked one that did.
-        verdicts: Dict[int, Tuple[bool, str]] = {}
-        for c_idx, candidate in enumerate(candidates):
-            check_result = await _llm_call(
-                FACT_CHECK_SYSTEM,
-                f"Article: {article_title}\n\nArticle content:\n{article_content[:1500]}\n\n"
-                f"Proposed post:\n{candidate}",
-                temperature=0.1,
-                max_tokens=2048,
-            )
-            reason = check_result.strip()
-            is_accurate = reason.upper().startswith("ACCURATE")
-            verdicts[c_idx] = (is_accurate, reason)
-            marker = "✅ PASS" if is_accurate else "⚠ FAIL"
-            logger.info("🦋 Fact-check %s candidate %d: %s — %s", marker, c_idx, candidate[:60], reason[:100])
+        verdicts = {c_idx: await fact_check(f"candidate {c_idx}", c) for c_idx, c in enumerate(candidates)}
 
         ranked = [idx] + [i for i in range(len(candidates)) if i != idx]
         post_text = None
         for check_idx in ranked:
-            if verdicts.get(check_idx, (False, ""))[0]:
+            if verdicts.get(check_idx):
                 post_text = candidates[check_idx]
                 logger.info("🦋 ✅ Using candidate %d (judge picked %d)", check_idx, idx)
                 break
 
+        # None of the cleanest drafts is true: try the ones with a tell, cleanest first.
+        for s_idx, spare_draft in enumerate(spare[:3]):
+            if post_text:
+                break
+            if await fact_check(f"spare {s_idx}", spare_draft):
+                post_text = spare_draft
+                logger.info("🦋 ✅ Using a spare draft: the clean ones failed the fact-check")
+
         if not post_text:
-            # All candidates failed fact-check — use the judge's pick anyway but log warning
-            post_text = candidates[idx]
-            logger.warning("🦋 ⚠ All candidates failed fact-check, using judge's pick (%d) anyway", idx)
+            # A post that gets the article wrong goes out under Soupy's name: don't post it.
+            logger.warning("🦋 ⚠ Every draft failed the fact-check, not posting")
+            return False, "Every draft failed the fact-check", None
 
         # Step 6: Fetch og:image and upload as blob for the link card thumbnail
         thumb_blob = None
@@ -2764,9 +2923,7 @@ class BlueskyEngageCog(commands.Cog):
             if not saved_date:
                 return False
 
-            import pytz
-
-            pacific = pytz.timezone("US/Pacific")
+            pacific = _local_tz()
             today_iso = datetime.now(pacific).date().isoformat()
             if saved_date != today_iso:
                 return False  # Saved schedule is from a different day
@@ -2802,12 +2959,10 @@ class BlueskyEngageCog(commands.Cog):
     def _generate_schedule(self) -> None:
         """Generate daily schedule: 4-7 replies + 1 repost + 1 original post.
 
-        All between 6am-11pm Pacific, randomly spaced, min 45min gap.
+        All between 6am-11pm local time (TIMEZONE), randomly spaced, min 45min gap.
         Each entry is (time, action) where action is 'reply', 'repost', or 'post'.
         """
-        import pytz
-
-        pacific = pytz.timezone("US/Pacific")
+        pacific = _local_tz()
         now_pacific = datetime.now(pacific)
         today = now_pacific.date()
 
@@ -2866,17 +3021,17 @@ class BlueskyEngageCog(commands.Cog):
         auto_replies_done = sum(
             1
             for c in self.history.get("comments", [])
-            if c.get("ts", "").startswith(today_iso) and c.get("source") == "auto"
+            if _local_day(c.get("ts", "")) == today_iso and c.get("source") == "auto"
         )
         auto_reposts_done = sum(
             1
             for r in self.history.get("reposts", [])
-            if r.get("ts", "").startswith(today_iso) and r.get("source") == "auto"
+            if _local_day(r.get("ts", "")) == today_iso and r.get("source") == "auto"
         )
         auto_posts_done = sum(
             1
             for p in self.history.get("posts", [])
-            if p.get("ts", "").startswith(today_iso) and p.get("source") == "auto"
+            if _local_day(p.get("ts", "")) == today_iso and p.get("source") == "auto"
         )
 
         # Remove completed actions from schedule
@@ -2945,9 +3100,7 @@ class BlueskyEngageCog(commands.Cog):
             if not self._is_auto_enabled():
                 return
 
-            import pytz
-
-            pacific = pytz.timezone("US/Pacific")
+            pacific = _local_tz()
             now_pacific = datetime.now(pacific)
             today_str = now_pacific.date().isoformat()
 
@@ -3008,14 +3161,14 @@ class BlueskyEngageCog(commands.Cog):
                     post_author = last.get("post_author", "someone")
                     orig_url = _post_url(last.get("post_uri", ""))
                     await self._report_to_musing_channel(
-                        f"just left a comment on {post_author}'s post\n" f"my reply: {url}\n" f"original: {orig_url}"
+                        f"just left a comment on {post_author}'s post\nmy reply: {url}\noriginal: {orig_url}"
                     )
                 elif action == "repost":
                     self._update_dashboard(last_repost=ts_now)
                     last = self.history.get("reposts", [])[-1] if self.history.get("reposts") else {}
                     orig_url = _post_url(last.get("post_uri", ""))
                     await self._report_to_musing_channel(
-                        f"shared someone's post\n" f"my repost: {url}\n" f"original: {orig_url}"
+                        f"shared someone's post\nmy repost: {url}\noriginal: {orig_url}"
                     )
                 elif action == "post":
                     self._update_dashboard(last_post=ts_now)
@@ -3088,15 +3241,13 @@ class BlueskyEngageCog(commands.Cog):
                         post_author = last.get("post_author", "someone")
                         orig_url = _post_url(last.get("post_uri", ""))
                         await self._report_to_musing_channel(
-                            f"just left a comment on {post_author}'s post\n"
-                            f"my reply: {result_url}\n"
-                            f"original: {orig_url}"
+                            f"just left a comment on {post_author}'s post\nmy reply: {result_url}\noriginal: {orig_url}"
                         )
                     elif label == "repost":
                         last = self.history.get("reposts", [])[-1] if self.history.get("reposts") else {}
                         orig_url = _post_url(last.get("post_uri", ""))
                         await self._report_to_musing_channel(
-                            f"shared someone's post\n" f"my repost: {result_url}\n" f"original: {orig_url}"
+                            f"shared someone's post\nmy repost: {result_url}\noriginal: {orig_url}"
                         )
                     elif label == "post":
                         await self._report_to_musing_channel(f"posted something on bluesky\n{result_url}")
