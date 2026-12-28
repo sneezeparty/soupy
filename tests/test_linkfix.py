@@ -16,7 +16,16 @@ from aiohttp import web
 
 from soupy import linkfix
 from soupy.cogs import linkfix as cog_module
-from soupy.linkfix import Preview, find_links, is_bare_links, is_video_page, not_playing, parse_sites
+from soupy.linkfix import (
+    Preview,
+    find_links,
+    is_bare_links,
+    is_video_page,
+    not_playing,
+    parse_sites,
+    photo_count,
+    photo_gaps,
+)
 from soupy.settings import settings
 
 ALL = parse_sites("")
@@ -155,6 +164,45 @@ def test_is_video_page_reads_the_fixer_pages_meta_tags():
         assert not is_video_page(page), page
 
 
+X_POST = "https://x.com/someone_example/status/123456789012345678?s=20"
+X_FIX = "https://fxtwitter.com/someone_example/status/123456789012345678"
+X_API = "https://api.fxtwitter.com/status/123456789012345678"
+
+
+def gaps(content, previews=(), fixers=ALL):
+    return photo_gaps(find_links(content, fixers), list(previews), fixers)
+
+
+def test_an_x_post_showing_at_most_one_photo_is_asked_about_on_the_fixers_api():
+    one = Preview("https://twitter.com/someone_example/status/123456789012345678", image=True)
+    assert gaps(X_POST, [one]) == [(X_FIX, X_API)]
+    assert gaps(X_POST) == [(X_FIX, X_API)], "no preview yet counts as no photos shown"
+    vx = parse_sites("x=vxtwitter.com")
+    assert gaps(X_POST, [one], vx) == [
+        (
+            "https://vxtwitter.com/someone_example/status/123456789012345678",
+            "https://api.vxtwitter.com/Twitter/status/123456789012345678",
+        )
+    ]
+
+
+def test_photo_gaps_skip_galleries_fixer_links_other_sites_and_unknown_fixers():
+    gallery = [Preview("https://twitter.com/someone_example/status/123456789012345678", image=True)] * 2
+    assert gaps(X_POST, gallery) == []
+    assert gaps("https://vxtwitter.com/someone_example/status/123456789012345678") == [], "a fixer shows them all"
+    assert gaps("https://bsky.app/profile/someone.example/post/3abcdefghij2k") == []
+    assert gaps(X_POST, fixers=parse_sites("x=newfixer.example")) == []
+
+
+def test_photo_count_reads_both_fixers_json():
+    assert photo_count({"code": 200, "tweet": {"media": {"photos": [{}, {}, {}]}}}) == 3
+    assert photo_count({"tweet": {"media": {"videos": [{}]}}}) == 0
+    assert photo_count({"tweet": {"media": None}}) == 0
+    assert photo_count({"media_extended": [{"type": "image"}, {"type": "image"}, {"type": "video"}]}) == 2
+    assert photo_count({"code": 404, "message": "NOT_FOUND"}) == 0
+    assert photo_count(["not", "a", "post"]) == 0
+
+
 def test_bare_links_are_recognized_with_or_without_the_archives_embed_notes():
     assert is_bare_links("https://oginstagram.com/reel/AbC123xyz/\nhttps://fxtwitter.com/a/status/1")
     assert is_bare_links("https://oginstagram.com/reel/AbC123xyz/ [Embed URL: https://oginstagram.com/reel/AbC123xyz/]")
@@ -171,15 +219,22 @@ OTHER_GUILD = 223456789012345678
 
 
 class FakeFixers:
-    """Stands in for reading fixer pages: ``videos`` are the fixer links whose page carries a video."""
+    """Stands in for the fixers: ``videos`` are the fixer links whose page carries a video,
+    ``photos`` the photo count each JSON address answers."""
 
     def __init__(self, *videos):
         self.videos = set(videos)
         self.asked = []
+        self.photos = {}
+        self.asked_api = []
 
     async def __call__(self, url, fixers):
         self.asked.append(url)
         return url in self.videos
+
+    async def photo_count(self, api_url):
+        self.asked_api.append(api_url)
+        return self.photos.get(api_url, 0)
 
 
 REEL_FIX = "https://oginstagram.com/reel/AbC123xyz/"
@@ -194,6 +249,7 @@ def link_settings(monkeypatch):
     monkeypatch.setattr(cog_module, "FIX_CHECK_SECONDS", 0)
     fixer_pages = FakeFixers(REEL_FIX)
     monkeypatch.setattr(cog_module, "fixer_has_video", fixer_pages)
+    monkeypatch.setattr(cog_module, "fixer_photo_count", fixer_pages.photo_count)
     settings.reload()
     yield fixer_pages
     monkeypatch.undo()
@@ -297,6 +353,37 @@ def test_cog_leaves_playing_videos_other_servers_bots_and_deleted_messages_alone
     assert link_settings.asked == [], "a video that plays, and everything else here, needs no fixer page"
 
 
+def _x_preview(*images):
+    """Discord's own preview of the X post: one embed per photo it shows."""
+    url = "https://twitter.com/someone_example/status/123456789012345678"
+    return [discord.Embed.from_dict({"type": "rich", "url": url, "image": {"url": i}}) for i in images]
+
+
+def test_cog_fixes_an_x_post_with_more_photos_than_its_preview_shows(link_settings):
+    link_settings.photos[X_API] = 3
+    cog = cog_module.LinkFixCog(MagicMock())
+    msg, fresh = _message(f"look {X_POST}", embeds=_x_preview("https://pbs.example/1.jpg"))
+    _run(cog, cog.on_message(msg))
+    assert link_settings.asked_api == [X_API]
+    fresh.reply.assert_awaited_once()
+    assert fresh.reply.call_args.args == (X_FIX,)
+
+
+def test_cog_leaves_x_posts_with_one_photo_or_a_full_gallery_alone(link_settings):
+    link_settings.photos[X_API] = 1
+    cog = cog_module.LinkFixCog(MagicMock())
+    msg, fresh = _message(X_POST, embeds=_x_preview("https://pbs.example/1.jpg"))
+    _run(cog, cog.on_message(msg))
+    fresh.reply.assert_not_awaited()
+
+    link_settings.photos[X_API] = 2
+    link_settings.asked_api.clear()
+    msg, fresh = _message(X_POST, embeds=_x_preview("https://pbs.example/1.jpg", "https://pbs.example/2.jpg"))
+    _run(cog, cog.on_message(msg))
+    fresh.reply.assert_not_awaited()
+    assert link_settings.asked_api == [], "a preview showing every photo needs no asking"
+
+
 def test_cog_does_nothing_when_switched_off(link_settings, monkeypatch):
     monkeypatch.setenv("LINK_FIX_ENABLED", "false")
     settings.reload()
@@ -320,6 +407,8 @@ def test_preview_of_reads_media_from_discord_embeds():
     )
     layout = discord.Embed.from_dict({"type": "components", "url": "https://a.example/c"})
     card = discord.Embed.from_dict({"type": "link", "url": "https://a.example/l", "title": "Log in"})
+    photo = discord.Embed.from_dict({"type": "rich", "url": "https://a.example/p", "image": {"url": "https://i/1.jpg"}})
+    assert cog_module.preview_of(photo) == Preview("https://a.example/p", image=True)
     assert cog_module.preview_of(copied) == Preview("https://a.example/v", video=True, video_file=True)
     assert cog_module.preview_of(page_only) == Preview("https://a.example/t", video=True)
     assert cog_module.preview_of(layout) == Preview("https://a.example/c", kind="components")
@@ -380,4 +469,40 @@ def test_fixer_has_video_is_false_when_the_fixer_cant_serve_the_post(caplog):
         cog_module.fixer_has_video("http://127.0.0.1:9/reel/AbC123xyz/", {"instagram": "127.0.0.1"})
     )
     assert unreachable is False
+    assert "swap it in LINK_FIX_SITES" in caplog.text
+
+
+def _ask_api(paths):
+    """``fixer_photo_count`` for each path on a stand-in fixer API, served from 127.0.0.1."""
+
+    async def status(request):
+        return web.json_response({"code": 200, "tweet": {"media": {"photos": [{}, {}]}}})
+
+    async def broken(request):
+        return web.Response(text="<html>not json</html>", content_type="text/html")
+
+    async def gone(request):
+        raise web.HTTPNotFound()
+
+    async def go():
+        app = web.Application()
+        app.router.add_get("/status/{id}", status)
+        app.router.add_get("/broken/{id}", broken)
+        app.router.add_get("/gone/{id}", gone)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            return [await cog_module.fixer_photo_count(f"http://127.0.0.1:{port}{p}") for p in paths]
+        finally:
+            await runner.cleanup()
+
+    return asyncio.run(go())
+
+
+def test_fixer_photo_count_reads_the_json_and_is_zero_when_it_cant(caplog):
+    assert _ask_api(["/status/123456789012345678", "/broken/1", "/gone/1"]) == [2, 0, 0]
+    assert asyncio.run(cog_module.fixer_photo_count("http://127.0.0.1:9/status/1")) == 0
     assert "swap it in LINK_FIX_SITES" in caplog.text

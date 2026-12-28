@@ -1,18 +1,22 @@
-"""Which links in a message are videos Discord can't play, and the fixer link to post instead.
+"""Which links in a message Discord can't show properly, and the fixer link to post instead.
 
-A video is the only thing worth fixing. Instagram and Facebook give Discord
+Two things are worth fixing. A video: Instagram and Facebook give Discord
 nothing to show (no preview at all, or a "log in" card), and X's own preview of
-a video tweet is a still that opens the tweet in a browser. Fixer sites serve
-the same post with a video Discord plays in the chat: ``instagram.com/reel/X``
-becomes ``oginstagram.com/reel/X``. A text or photo post is left alone, preview
-or not. Fixer sites die every year or so, which is why the domain for each site
-is a setting, ``LINK_FIX_SITES``.
+a video tweet is a still that opens the tweet in a browser. And an X post with
+several photos: Discord's own preview of it shows the first one only. Fixer
+sites serve the same post with a video Discord plays in the chat, or every
+photo: ``instagram.com/reel/X`` becomes ``oginstagram.com/reel/X``. A text
+post, or a post with one photo, is left alone, preview or not. Fixer sites die
+every year or so, which is why the domain for each site is a setting,
+``LINK_FIX_SITES``.
 
 The cog (``soupy.cogs.linkfix``) waits for Discord to build a message's
 previews, describes each one as a :class:`Preview`, and asks :func:`not_playing`
 which links have no playing video. Then it reads each one's fixer page the way
 Discord would, and :func:`is_video_page` says whether there is a video to play.
-Nothing here touches Discord or the network.
+:func:`photo_gaps` says which X links show at most one photo; the fixer's JSON
+for the post says how many it has (:func:`photo_count`). Nothing here touches
+Discord or the network.
 
 A link is left alone when it is:
 
@@ -36,6 +40,18 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 logger = logging.getLogger(__name__)
 
 MAX_LINKS = 5
+
+# Discord's own preview of an X post shows its first photo; a fixer shows them
+# all (checked Dec 2026). Worth a fix from this many photos.
+MIN_PHOTOS = 2
+# Where each X fixer serves a post as JSON, for its photo count. With a fixer
+# not listed here, X posts with several photos aren't fixed.
+PHOTO_APIS: Dict[str, str] = {
+    "fxtwitter.com": "https://api.fxtwitter.com/status/{id}",
+    "fixupx.com": "https://api.fxtwitter.com/status/{id}",
+    "vxtwitter.com": "https://api.vxtwitter.com/Twitter/status/{id}",
+    "fixvx.com": "https://api.vxtwitter.com/Twitter/status/{id}",
+}
 
 
 @dataclass(frozen=True)
@@ -130,6 +146,7 @@ class Preview:
     kind: str = "rich"  # "components" is the newer layout fixer sites use, with its media inside
     video: bool = False  # the preview names a video
     video_file: bool = False  # ...and Discord copied the file, so it plays in the chat
+    image: bool = False  # the preview shows a picture (a gallery is one preview per picture)
 
 
 def plays(preview: Preview) -> bool:
@@ -265,17 +282,52 @@ def not_playing(links: Sequence[Link], previews: Sequence[Preview], fixers: Dict
     """
     out: List[str] = []
     for link in links:
-        mine = [p for p in previews if _same_post(p.url, link, fixers)]
-        if not mine and sum(1 for other in links if other.site is link.site) == 1:
-            # One link to this site: Discord may have filed its preview under the
-            # resolved address (a short link's full one), so any preview from the site is its.
-            mine = [p for p in previews if (site_of(p.url, fixers) or (None,))[0] is link.site]
+        mine = _previews_of(link, links, previews, fixers)
         if any(plays(p) for p in mine):
             continue
         fixed = rewrite(link, fixers[link.site.name])
         if fixed and fixed not in out:
             out.append(fixed)
     return out
+
+
+def photo_gaps(links: Sequence[Link], previews: Sequence[Preview], fixers: Dict[str, str]) -> List[Tuple[str, str]]:
+    """``(fixer link, the fixer's JSON for the post)`` for each X link whose preview shows under two photos.
+
+    Only links to X itself: a link already on a fixer shows every photo. Most
+    of these are text posts or have one photo; :func:`photo_count` on the JSON
+    says which have more.
+    """
+    fixer = fixers.get("x", "")
+    api = PHOTO_APIS.get(fixer)
+    if api is None:
+        return []
+    out: List[Tuple[str, str]] = []
+    for link in links:
+        if link.site.name != "x" or link.on_mirror:
+            continue
+        mine = _previews_of(link, links, previews, fixers)
+        if sum(1 for p in mine if p.image) >= MIN_PHOTOS or any(plays(p) for p in mine):
+            continue
+        fixed = rewrite(link, fixer)
+        if fixed and all(fixed != f for f, _ in out):
+            out.append((fixed, api.format(id=link.post_id)))
+    return out
+
+
+def photo_count(data: object) -> int:
+    """How many photos a post has, from a fixer's JSON (FxTwitter's or vxTwitter's shape). 0 when unreadable."""
+    if not isinstance(data, dict):
+        return 0
+    tweet = data.get("tweet")
+    if isinstance(tweet, dict):
+        media = tweet.get("media")
+        photos = media.get("photos") if isinstance(media, dict) else None
+        return len(photos) if isinstance(photos, list) else 0
+    media = data.get("media_extended")
+    if not isinstance(media, list):
+        return 0
+    return sum(1 for m in media if isinstance(m, dict) and m.get("type") == "image")
 
 
 _META_TAG = re.compile(r"<meta\b[^>]*>", re.I)
@@ -300,6 +352,17 @@ def is_video_page(html: str) -> bool:
         if key == "twitter:card" and value == "player":
             return True
     return False
+
+
+def _previews_of(
+    link: Link, links: Sequence[Link], previews: Sequence[Preview], fixers: Dict[str, str]
+) -> List[Preview]:
+    mine = [p for p in previews if _same_post(p.url, link, fixers)]
+    if not mine and sum(1 for other in links if other.site is link.site) == 1:
+        # One link to this site: Discord may have filed its preview under the
+        # resolved address (a short link's full one), so any preview from the site is its.
+        mine = [p for p in previews if (site_of(p.url, fixers) or (None,))[0] is link.site]
+    return mine
 
 
 def _same_post(url: str, link: Link, fixers: Dict[str, str]) -> bool:

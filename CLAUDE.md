@@ -103,8 +103,8 @@ Web panel binds to `0.0.0.0:4941` by default (override with `SOUPY_WEB_HOST` / `
 | [soupy/msn.py](soupy/msn.py) | Resolves an msn.com link to the article it was syndicated from |
 | [soupy/slop.py](soupy/slop.py) | Anti-slop rules for Bluesky drafts: the prompt block and the tell detector |
 | [soupy/triggers.py](soupy/triggers.py) | Pure respond/don't-respond predicates |
-| [soupy/cogs/linkfix.py](soupy/cogs/linkfix.py) | Cog — replies with a fixer-site link (oginstagram.com, fxtwitter.com …) when a member's link is a video Discord can't play, checked on the fixer's page first; `LINK_FIX_*` settings |
-| [soupy/linkfix.py](soupy/linkfix.py) | Pure rules behind it: which links are posts, which previews play a video, whether a fixer page has one, the rewrite. Soupy's link-only replies are kept out of chat history and his self-memory (`is_bare_links`) |
+| [soupy/cogs/linkfix.py](soupy/cogs/linkfix.py) | Cog — replies with a fixer-site link (oginstagram.com, fxtwitter.com …) when a member's link is a video Discord can't play (checked on the fixer's page first) or an X post with more photos than Discord's preview shows (counted from the fixer's JSON); `LINK_FIX_*` settings |
+| [soupy/linkfix.py](soupy/linkfix.py) | Pure rules behind it: which links are posts, which previews play a video, whether a fixer page has one, which X previews show under two photos, the rewrite. Soupy's link-only replies are kept out of chat history and his self-memory (`is_bare_links`) |
 | [soupy/cogs/wrapped.py](soupy/cogs/wrapped.py) | Cog — year-end Wrapped: `!wrapped` (owner) posts the server's deck with a 🎁 Open my Wrapped button; each member pages through their own deck privately and posts all or part of it; `WRAPPED_COMMAND` brings the server's deck back. `WRAPPED_REHEARSAL` limits it to owners |
 | [soupy/wrapped.py](soupy/wrapped.py) | The decks folder behind it (`WRAPPED_DIR`, `wrapped.json`): loading, checks, splitting a deck into messages of ten. The decks are real members' stats and never enter the repo |
 | [soupy/timeaware.py](soupy/timeaware.py) | Time awareness for chat: the clock line, age phrases, history markers |
